@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>SyncPad Pro+</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+<style>
+body{
+  margin:0;
+  font-family:monospace;
+  overflow:hidden;
+  background:#111;
+  color:white;
+}
+
+#JOIN{
+  height:100vh;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  align-items:center;
+  gap:10px;
+}
+
+#JOIN input{
+  padding:10px;
+  width:250px;
+  border:none;
+  outline:none;
+}
+
+#JOIN button{
+  padding:10px 20px;
+  cursor:pointer;
+}
+
+#APP{
+  display:none;
+  height:100vh;
+  flex-direction:column;
+}
+
+header{
+  padding:10px;
+  background:#000;
+  color:#fff;
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+}
+
+textarea{
+  flex:1;
+  width:100%;
+  font-size:16px;
+  padding:12px;
+  outline:none;
+  border:none;
+  resize:none;
+  background:#1b1b1b;
+  color:white;
+  box-sizing:border-box;
+  line-height:20px;
+}
+
+.av{
+  width:25px;
+  height:25px;
+  border-radius:50%;
+  background:#444;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  margin-left:5px;
+  color:white;
+}
+
+.cursor{
+  position:absolute;
+  width:2px;
+  height:18px;
+  background:red;
+  animation:blink 1s infinite;
+  pointer-events:none;
+}
+
+@keyframes blink{
+  50%{opacity:0}
+}
+</style>
+</head>
+
+<body>
+
+<!-- JOIN -->
+<div id="JOIN">
+
+  <h2>SyncPad Pro+</h2>
+
+  <button onclick="loginAnon()">
+    Continue Anonymously
+  </button>
+
+  <hr style="width:250px">
+
+  <input id="name" placeholder="Name"/>
+  <input id="room" placeholder="Room code"/>
+
+  <button onclick="start()">
+    Join Room
+  </button>
+
+</div>
+
+<!-- APP -->
+<div id="APP">
+
+  <header>
+    <div>
+      Room:
+      <span id="rid"></span>
+    </div>
+
+    <div id="users"></div>
+  </header>
+
+  <textarea id="editor"></textarea>
+
+</div>
+
+<script>
+window.addEventListener("DOMContentLoaded",()=>{
+
+/* ================= SUPABASE ================= */
+
+const sb = supabase.createClient(
+  "https://wjfogyfuwsiyctkerzkh.supabase.co",
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndqZm9neWZ1d3NpeWN0a2VyemtoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk2OTY1NjIsImV4cCI6MjA5NTI3MjU2Mn0.hOof8nKQeCzXV_5FAmnIMs9yFR7Qh6w1IgOHrSKV1v0"
+);
+
+let channel;
+let room="";
+let name="";
+let text="";
+let saveTimer;
+
+const ed = document.getElementById("editor");
+
+/* ================= AUTH ================= */
+
+window.loginAnon = async function(){
+
+  const { error } =
+    await sb.auth.signInAnonymously();
+
+  if(error){
+    alert(error.message);
+    return;
+  }
+
+  alert("Logged in");
+}
+
+/* ================= START ================= */
+
+window.start = async function(){
+
+  const {
+    data:{ user }
+  } = await sb.auth.getUser();
+
+  if(!user){
+    alert("Login first");
+    return;
+  }
+
+  name =
+    document.getElementById("name").value || "Anon";
+
+  room =
+    document.getElementById("room").value || "main";
+
+  /* sanitize */
+  name = name.replace(/[<>]/g,'');
+
+  room = room.replace(/[^a-zA-Z0-9_-]/g,'');
+
+  if(room.length < 2){
+    alert("Invalid room");
+    return;
+  }
+
+  document.getElementById("JOIN").style.display="none";
+
+  document.getElementById("APP").style.display="flex";
+
+  document.getElementById("rid").innerText = room;
+
+  /* CREATE ROOM ONLY IF MISSING */
+  await createRoom();
+
+  init();
+}
+
+/* ================= CREATE ROOM ================= */
+
+async function createRoom(){
+
+  const {
+    data
+  } = await sb
+    .from("documents")
+    .select("room")
+    .eq("room",room)
+    .maybeSingle();
+
+  /* room exists */
+  if(data) return;
+
+  const {
+    data:{ user }
+  } = await sb.auth.getUser();
+
+  await sb.from("documents").insert({
+    room,
+    content:"",
+    owner:user.id,
+    updated_at:new Date()
+  });
+}
+
+/* ================= INIT ================= */
+
+async function init(){
+
+  channel = sb.channel("room-"+room,{
+    config:{
+      presence:{
+        key:name
+      }
+    }
+  });
+
+  /* LOAD EXISTING DOC */
+  await loadDoc();
+
+  /* INSERT RECEIVER */
+  channel.on(
+    "broadcast",
+    {event:"insert"},
+    ({payload})=>{
+
+      text =
+        text.slice(0,payload.pos) +
+        payload.char +
+        text.slice(payload.pos);
+
+      ed.value = text;
+    }
+  );
+
+  /* DELETE RECEIVER */
+  channel.on(
+    "broadcast",
+    {event:"delete"},
+    ({payload})=>{
+
+      text =
+        text.slice(0,payload.pos) +
+        text.slice(payload.pos + 1);
+
+      ed.value = text;
+    }
+  );
+
+  /* CURSOR */
+  channel.on(
+    "broadcast",
+    {event:"cursor"},
+    ({payload})=>{
+      drawCursor(payload);
+    }
+  );
+
+  /* USERS */
+  channel.on(
+    "presence",
+    {event:"sync"},
+    ()=>{
+      renderUsers();
+    }
+  );
+
+  /* REMOVE CURSOR */
+  channel.on(
+    "presence",
+    {event:"leave"},
+    ({key})=>{
+
+      const el =
+        document.getElementById("c-"+key);
+
+      if(el) el.remove();
+    }
+  );
+
+  /* INPUT */
+  ed.addEventListener("input",(e)=>{
+
+    const pos = ed.selectionStart;
+
+    /* INSERT */
+    if(e.inputType === "insertText"){
+
+      const char = e.data;
+
+      channel.send({
+        type:"broadcast",
+        event:"insert",
+        payload:{
+          pos:pos-1,
+          char
+        }
+      });
+    }
+
+    /* DELETE */
+    else if(
+      e.inputType === "deleteContentBackward"
+    ){
+
+      channel.send({
+        type:"broadcast",
+        event:"delete",
+        payload:{
+          pos
+        }
+      });
+    }
+
+    text = ed.value;
+
+    sendCursor();
+
+    clearTimeout(saveTimer);
+
+    saveTimer =
+      setTimeout(saveDoc,1000);
+  });
+
+  /* CURSOR UPDATE */
+  ed.addEventListener("keyup",sendCursor);
+
+  ed.addEventListener("click",sendCursor);
+
+  channel.subscribe(status=>{
+
+    if(status==="SUBSCRIBED"){
+
+      channel.track({
+        name
+      });
+    }
+  });
+}
+
+/* ================= LOAD ================= */
+
+async function loadDoc(){
+
+  const {
+    data
+  } = await sb
+    .from("documents")
+    .select("content")
+    .eq("room",room)
+    .maybeSingle();
+
+  if(data){
+
+    text = data.content || "";
+
+    ed.value = text;
+  }
+}
+
+/* ================= SAVE ================= */
+
+async function saveDoc(){
+
+  const {
+    data:{ user }
+  } = await sb.auth.getUser();
+
+  if(!user) return;
+
+  const { error } =
+    await sb
+    .from("documents")
+    .update({
+      content:ed.value,
+      updated_at:new Date()
+    })
+    .eq("room",room);
+
+  if(error){
+    console.error(error);
+  }
+}
+
+/* ================= CURSOR ================= */
+
+function sendCursor(){
+
+  channel.send({
+    type:"broadcast",
+    event:"cursor",
+    payload:{
+      name,
+      pos:ed.selectionStart
+    }
+  });
+}
+
+function drawCursor(data){
+
+  if(data.name === name) return;
+
+  let el =
+    document.getElementById("c-"+data.name);
+
+  if(!el){
+
+    el = document.createElement("div");
+
+    el.id = "c-"+data.name;
+
+    el.className = "cursor";
+
+    document.body.appendChild(el);
+  }
+
+  const before =
+    ed.value.substring(0,data.pos);
+
+  const lines =
+    before.split("\n");
+
+  el.style.top =
+    (lines.length * 20 + 60) + "px";
+
+  el.style.left =
+    (lines[lines.length-1].length * 8 + 15) + "px";
+}
+
+/* ================= USERS ================= */
+
+function renderUsers(){
+
+  const state =
+    channel.presenceState();
+
+  const users =
+    Object.values(state).flat();
+
+  document.getElementById("users").innerHTML =
+    users.map(u=>
+      `<div class="av">
+        ${u.name?.[0] || "?"}
+      </div>`
+    ).join("");
+}
+
+});
+</script>
+
+</body>
+</html>
